@@ -64,8 +64,8 @@ section{display:none}section.a{display:block;animation:in .25s}
 .sub{margin:14px 0 6px;font-size:12px;color:var(--mu)}.sub:first-child{margin-top:0}
 .tbl{overflow-x:auto}.tbl table{min-width:100%}
 nav button{font-size:10.5px}
-#trk-score th,#trk-score td,#trk-sig td:nth-child(n+2),#trk-trades td:nth-child(-n+4){white-space:nowrap}
-#trk-trades td:first-child small{display:block}
+#trk-score table{font-size:11px}#trk-score th,#trk-score td{padding:7px 2px;white-space:nowrap}#trk-sig td:nth-child(n+2){white-space:nowrap}
+.seg2{display:flex;gap:6px;margin:0 0 8px}.seg2 button{font:inherit;font-size:12px;color:var(--mu);background:none;border:1px solid var(--line);border-radius:8px;padding:4px 10px}.seg2 button.a{color:var(--cy);border-color:#22d3ee66;background:#22d3ee14}
 </style>
 </head>
 <body>
@@ -95,7 +95,7 @@ nav button{font-size:10.5px}
     <div class="card"><h2>淨值曲線</h2><canvas id="cv2"></canvas>
       <div class="leg"><span><i style="background:#22d3ee"></i>照建議操作</span><span><i style="background:#8b9ac7"></i>母體等權（滿倉）</span></div></div>
     <div class="card"><h2>前瞻驗證：名單上的股票之後表現如何</h2><div id="trk-score"></div></div>
-    <div class="card"><h2>已結束的交易（買進→賣出）</h2><div id="trk-trades"></div></div>
+    <div class="card"><h2>已結束的交易（買進→賣出）</h2><div class="seg2" id="trk-sort"><button data-s="profit" class="a">獲利高→低</button><button data-s="new">最新優先</button></div><div id="trk-trades"></div></div>
     <div class="card"><h2>哪些訊號最有效（偏多名單，10 日超額）</h2><div id="trk-sig"></div></div>
     <div class="card small" id="trk-note"></div>
   </section>
@@ -134,10 +134,10 @@ nav button{font-size:10.5px}
 </nav>
 <script>
 const $=s=>document.querySelector(s), pct=(v,d=1)=>(v*100).toFixed(d)+"%", f1=(v,d=1)=>v==null?"—":Number(v).toFixed(d);
-const KEY="twr:";
+const KEY="twr:";const DIAG={};
 async function load(name){
-  try{const r=await fetch(name+"?t="+Date.now(),{cache:"no-store"});if(!r.ok)throw 0;const j=await r.json();try{localStorage.setItem(KEY+name,JSON.stringify(j))}catch(e){}return j}
-  catch(e){try{const s=localStorage.getItem(KEY+name);if(s)return JSON.parse(s)}catch(_){}return null}
+  try{const r=await fetch(name+"?t="+Date.now(),{cache:"no-store"});if(!r.ok){DIAG[name]=r.status;throw 0}const j=await r.json();try{localStorage.setItem(KEY+name,JSON.stringify(j))}catch(e){}return j}
+  catch(e){if(DIAG[name]==null)DIAG[name]="連線失敗";try{const s=localStorage.getItem(KEY+name);if(s)return JSON.parse(s)}catch(_){}return null}
 }
 function net(){const c=$("#net");const on=navigator.onLine;c.textContent=on?"線上":"離線模式";c.className="chip "+(on?"on":"off")}
 addEventListener("online",net);addEventListener("offline",net);net();
@@ -202,16 +202,24 @@ function advRow(r){
 }
 function scoreTable(c){
   const W=["1","5","10","20"],cell=(x,f)=>x&&x.n?f(x):"—";
-  return `<table><tr><th>持有</th><th>偏多筆數</th><th>平均</th><th>超額</th><th>命中</th><th>偏空平均</th><th>跌命中</th></tr>`+W.map(w=>{
+  return `<div class="tbl"><table><tr><th>持有</th><th>多筆數</th><th>多均</th><th>超額</th><th>命中</th><th>空均</th><th>空命中</th></tr>`+W.map(w=>{
     const b=c.B[w],s=c.S[w];
-    return `<tr><td>${w} 日</td><td>${b.n||0}</td><td>${cell(b,x=>pc(x.avg))}</td><td>${cell(b,x=>pc(x.excess))}</td><td>${cell(b,x=>(x.rate*100).toFixed(0)+"%")}</td><td>${cell(s,x=>pc(x.avg))}</td><td>${cell(s,x=>(x.rate*100).toFixed(0)+"%")}</td></tr>`}).join("")+`</table>`;
+    return `<tr><td>${w} 日</td><td>${b.n||0}</td><td>${cell(b,x=>pc(x.avg))}</td><td>${cell(b,x=>pc(x.excess))}</td><td>${cell(b,x=>(x.rate*100).toFixed(0)+"%")}</td><td>${cell(s,x=>pc(x.avg))}</td><td>${cell(s,x=>(x.rate*100).toFixed(0)+"%")}</td></tr>`}).join("")+`</table></div>`;
 }
+let TRSORT="profit";
+function renderTrades(){
+  if(!TRK)return;const T=[...TRK.trades];
+  if(TRSORT==="profit")T.sort((a,b)=>b.ret-a.ret);else T.reverse();
+  const tr=T.slice(0,100);
+  $("#trk-trades").innerHTML=tr.length?`<div class="small" style="margin-bottom:4px">共 ${T.length} 筆${T.length>100?"，顯示前 100 筆":""}</div>`+tr.map(t=>`<div class="stk"><div class="m"><div class="n">${t.name}<i>${t.code}</i></div><div class="r">${t.entry_date.slice(5)}→${t.exit_date.slice(5)}｜持有 ${t.days} 日｜${t.why||"—"}${t.live?"":"（補）"}</div></div><div class="sc" style="width:84px"><b>${pc(t.ret)}</b></div></div>`).join(""):'<div class="empty">尚無已結束交易</div>';
+}
+document.querySelectorAll("#trk-sort button").forEach(b=>b.onclick=()=>{TRSORT=b.dataset.s;document.querySelectorAll("#trk-sort button").forEach(x=>x.classList.toggle("a",x===b));renderTrades()});
 function renderTrk(j){
   TRK=j;const st=j.stats,eq=st.equity;
   $("#trk-verdict").innerHTML=st.verdict.map(v=>`<div class="vd">${v}</div>`).join("")+`<div class="vd">「命中」：偏多＝上漲且贏過母體；偏空＝之後下跌。超額＝個股報酬減同期母體平均。</div>`;
   const a=j.advice;
   if(a){
-    const rows=[...a.rows].sort((x,y)=>ACT_ORDER[x.act]-ACT_ORDER[y.act]);
+    const rows=[...a.rows].sort((x,y)=>ACT_ORDER[x.act]-ACT_ORDER[y.act]||((y.ret??-9)-(x.ret??-9))||((y.score||0)-(x.score||0)));
     $("#trk-adv").innerHTML=rows.length?rows.map(advRow).join(""):'<div class="empty">目前沒有持股，也沒有新的買進訊號。</div>';
     $("#trk-advd").textContent=`依 ${a.date} 收盤資料。買進＝新進場、續買＝訊號再現、抱＝繼續持有、賣出＝出場。實際成交以隔日開盤價計。`;
   }else $("#trk-adv").innerHTML='<div class="empty">尚無資料</div>';
@@ -222,19 +230,25 @@ function renderTrk(j){
     K("平均持有",dy==null?"—":dy.toFixed(1)+" 日"),K("持股中",st.open_n+" 檔"),K("未實現(組合)",pc(st.unrealized,1))].join("");
   const lv=st.live,bf=st.backfill;
   $("#trk-score").innerHTML=`<div class="sub">實盤前瞻（${st.live_start?st.live_start+" 之後":"尚未開始"}）</div>`+scoreTable(lv.card)+`<div class="sub">歷史重播（回補，用過去資料逐日重算名單）</div>`+scoreTable(bf.card);
-  const tr=[...T].reverse().slice(0,30);
-  $("#trk-trades").innerHTML=tr.length?`<div class="tbl"><table><tr><th>股票</th><th>買→賣</th><th>報酬</th><th>日</th><th>賣出原因</th></tr>${tr.map(t=>`<tr><td>${t.name}<span class="small"> ${t.code}</span></td><td>${t.entry_date.slice(5)}→${t.exit_date.slice(5)}</td><td>${pc(t.ret)}</td><td>${t.days}</td><td style="text-align:right">${t.why||"—"}${t.live?"":'<span class="small">（補）</span>'}</td></tr>`).join("")}</table></div>`:'<div class="empty">尚無已結束交易</div>';
+  renderTrades();
   const nm=st.sig_names||{};
   $("#trk-sig").innerHTML=st.by_signal.length?`<table><tr><th>訊號</th><th>筆數</th><th>10日超額</th></tr>${st.by_signal.map(x=>`<tr><td>${nm[x.id]||x.id}</td><td>${x.n}</td><td>${pc(x.excess)}</td></tr>`).join("")}</table>`:'<div class="empty">樣本還不夠（每個訊號至少 5 筆）</div>';
   const p=j.params;
   $("#trk-note").innerHTML=`規則：收盤出訊號、隔日開盤成交；最多同時 ${p.max_pos} 檔等權；停損 ${p.stop*100}%、自高點回落 ${p.trail*100}% 停利、最長持有 ${p.max_hold} 日；賣出後 ${p.cooldown} 日不買回。成本已計：手續費 ${(p.fee*100).toFixed(4)}%×2＋證交稅 ${p.tax*100}%。<br>限制：這是紙上模擬，不是真實下單；漲跌停鎖死視為成交不了；除權息當天股價下跌會被當成虧損（小幅低估報酬）；母體基準滿倉而策略有閒置現金，淨值比較對策略偏嚴格。「回補」是用歷史重播，真正可信的是「實盤前瞻」，需累積至少 30 筆。僅供研究，不構成投資建議。`;
   if(document.querySelector("#t-trk.a"))drawTrk();
 }
+function diagTrk(oldFmt){
+  const st=DIAG["track.json"];
+  return `<div class="vd"><b>找不到追蹤資料（track.json）${st?"，伺服器回應："+st:""}。</b>代表 GitHub 上的每日流程還沒產生它。</div>`
+   +(oldFmt?`<div class="vd" style="color:#fbbf24">偵測到「買進／賣出」資料還是舊格式（screen.py 產生）→ 很可能 GitHub 上跑的還是<b>舊版 daily.yml</b>。</div>`:"")
+   +`<div class="vd">請依序檢查：<br>① repo 內 <b>.github/workflows/daily.yml</b> 是否已換成新版（內容要有 <b>track.py</b> 那一步）<br>② GitHub → Actions → 最近一次執行，看哪一步有紅色 ✗<br>③ repo 根目錄是否有 stock_signals.py、track.py（跑成功後會多出 stocks_hist.json、track.json）</div>`;
+}
 (async()=>{
   const [s,t,k]=await Promise.all([load("signals.json"),load("stocks.json"),load("track.json")]);
-  if(k)renderTrk(k);else $("#trk-verdict").textContent="尚無追蹤資料，請先執行 Actions（需要 stocks_hist.json 與 track.py）";
+  const oldFmt=!!(t&&t.buy&&t.buy[0]&&t.buy[0].vol_ratio===undefined);
+  if(k)renderTrk(k);else $("#trk-verdict").innerHTML=diagTrk(oldFmt);
   if(s)renderSig(s);else{$("#asof").textContent="尚無資料，請先執行 Actions";$("#act").textContent="—"}
-  if(t){renderStocks(t);if(t.demo)$("#demo").hidden=false}
+  if(t){if(oldFmt){$("#demo").textContent="⚠ 個股資料是舊格式，下方欄位可能缺漏。請更新 GitHub 的 daily.yml 並重新執行 Actions。";$("#demo").hidden=false}renderStocks(t);if(t.demo)$("#demo").hidden=false}
 })();
 if("serviceWorker"in navigator)addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{}));
 </script>
