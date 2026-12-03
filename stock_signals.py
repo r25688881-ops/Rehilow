@@ -64,6 +64,39 @@ def pick(hist, dates, i):
     return sorted(buys, key=key, reverse=True)[:PICK], sorted(sells, key=key, reverse=True)[:PICK], len(universe)
 
 
+def pick_mom(hist, dates, i):
+    """動能（順勢）選股：資料截至 dates[i]，不看未來。
+    條件：收盤 > 20 日均 > 60 日均、距 60 日高點 3% 內、近 60 日漲幅為正、量比 ≥ 0.8。
+    依近 60 日漲幅由高到低取前 PICK 檔。出場訊號 = 收盤跌破 20 日均線（回傳完整清單，不截斷）。
+    回傳 (buys, exits)；buys 格式與 pick() 相容。"""
+    ds = dates[:i + 1]
+    last, recent = ds[-1], ds[-20:]
+    turn = {}
+    for code in hist["d"][last]:
+        vals = [hist["d"][d][code][5] for d in recent if code in hist["d"][d]]
+        if len(vals) >= 15:
+            turn[code] = sum(vals) / len(vals)
+    universe = sorted(turn, key=turn.get, reverse=True)[:TOPN]
+    win = ds[-61:]
+    cands, exits = [], []
+    for code in universe:
+        o, h, l, c, v, val = series(hist, code, win)
+        if len(c) < 61:
+            continue
+        ma20, ma60 = sum(c[-20:]) / 20, sum(c[-60:]) / 60
+        if c[-1] < ma20:
+            exits.append({"code": code})
+        base = sum(v[-21:-1]) / 20
+        vr = v[-1] / base if base else 1.0
+        ret = c[-1] / c[0] - 1
+        if c[-1] > ma20 > ma60 and c[-1] >= max(h[-60:]) * 0.97 and ret > 0 and vr >= 0.8:
+            cands.append({"code": code, "name": hist["names"].get(code, ""), "close": c[-1],
+                          "score": round(ret * 100, 1), "ids": ["MOM"], "turnover": round(turn[code] / 1e8, 2),
+                          "reasons": [f"近60日漲 {ret * 100:.0f}%", "貼近60日高點", "站上月季線"]})
+    cands.sort(key=lambda x: (x["score"], x["turnover"]), reverse=True)
+    return cands[:PICK], exits
+
+
 def run():
     with open(os.path.join(ROOT, "stocks_hist.json"), encoding="utf-8") as f:
         hist = json.load(f)

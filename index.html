@@ -94,7 +94,9 @@ nav button{font-size:10.5px}
     <div class="card"><h2>今日操作建議（明日開盤執行）</h2><div id="trk-adv"></div><div class="small" id="trk-advd" style="margin-top:8px"></div></div>
     <div class="card"><h2>累計績效（紙上交易）</h2><div class="grid" id="trk-kpi"></div></div>
     <div class="card"><h2>淨值曲線</h2><canvas id="cv2"></canvas>
-      <div class="leg"><span><i style="background:#22d3ee"></i>照建議</span><span><i style="background:#fbbf24"></i>不過濾</span><span><i style="background:#8b9ac7"></i>母體等權</span></div></div>
+      <div class="leg"><span><i style="background:#22d3ee"></i>照建議</span><span><i style="background:#fbbf24"></i>不過濾</span><span><i style="background:#8b9ac7"></i>母體等權</span><span><i style="background:#c084fc"></i>動能選股</span></div></div>
+    <div class="card"><h2>四種做法並排比較</h2><div id="trk-cmp"></div><div class="small" id="trk-cmpv" style="margin-top:8px"></div></div>
+    <div class="card"><h2>動能選股：今日建議</h2><div id="trk-advm"></div><div class="small" style="margin-top:8px">順勢策略：站上月/季線、貼近 60 日高點、近 60 日漲幅最大者；收盤跌破 20 日線出場。與上方「反轉」建議獨立，用來比較哪種選股較準。</div></div>
     <div class="card"><h2>前瞻驗證：名單上的股票之後表現如何</h2><div id="trk-score"></div></div>
     <div class="card"><h2>大盤在季線上／下：偏多名單表現</h2><div id="trk-reg"></div><div class="small" style="margin-top:8px">看「超跌反彈」訊號是不是只有大盤轉強時才有效。筆數少於 30 的格子參考價值很低。</div></div>
     <div class="card"><h2>已結束的交易（買進→賣出）</h2><div class="seg2" id="trk-sort"><button data-s="profit" class="a">獲利高→低</button><button data-s="new">最新優先</button></div><div id="trk-trades"></div></div>
@@ -171,18 +173,18 @@ function renderSig(j){
   $("#eqs").innerHTML=s?`樣本外（${e.dates[0]} 起）：策略年化 ${pct(s.cagr)}、最大回檔 ${pct(s.mdd)}；買進持有年化 ${pct(b.cagr)}、最大回檔 ${pct(b.mdd)}；切換 ${e.trades} 次。`:"";
   $("#bt-note").innerHTML=`資料 ${j.data_start} ~ ${j.data_end}（${j.n_days} 個交易日）。訓練/樣本外分界 ${j.split_date}。基準：任意一天持有 ${j.horizon} 日後上漲機率，訓練期 ${pct(j.base_rate.train_up,0)}、樣本外 ${pct(j.base_rate.test_up,0)}。訊號需明顯優於基準才算有效。多組合同時比較有「多重檢定」風險，單次通過不代表真有預測力。`;
 }
-function drawLines(cv,A,B,C){
+function drawLines(cv,A,B,C,D){
   const dpr=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;if(!w||!A.length)return;
   cv.width=w*dpr;cv.height=h*dpr;const g=cv.getContext("2d");g.scale(dpr,dpr);
-  const all=[...A,...B,...(C||[])],mn=Math.min(...all),mx=Math.max(...all),n=A.length,P=6;
+  const all=[...A,...B,...(C||[]),...(D||[])],mn=Math.min(...all),mx=Math.max(...all),n=A.length,P=6;
   const X=i=>P+(w-2*P)*i/Math.max(1,n-1),Y=v=>h-P-(h-2*P)*(v-mn)/(mx-mn||1);
   g.strokeStyle="#1d2a55";g.lineWidth=1;for(let i=0;i<4;i++){const y=P+(h-2*P)*i/3;g.beginPath();g.moveTo(0,y);g.lineTo(w,y);g.stroke()}
   const line=(a,c,lw,glow)=>{g.beginPath();a.forEach((v,i)=>i?g.lineTo(X(i),Y(v)):g.moveTo(X(i),Y(v)));g.strokeStyle=c;g.lineWidth=lw;g.shadowColor=glow?c:"transparent";g.shadowBlur=glow?10:0;g.stroke();g.shadowBlur=0};
-  line(B,"#8b9ac7",1.5,false);if(C)line(C,"#fbbf24",1.6,false);line(A,"#22d3ee",2.2,true);
+  line(B,"#8b9ac7",1.5,false);if(C)line(C,"#fbbf24",1.6,false);if(D)line(D,"#c084fc",2,true);line(A,"#22d3ee",2.2,true);
 }
 function drawEq(){if(SIG&&SIG.equity.dates.length)drawLines($("#cv"),SIG.equity.strategy,SIG.equity.buyhold)}
 let TRK=null;
-function drawTrk(){if(TRK&&TRK.stats.equity.dates.length)drawLines($("#cv2"),TRK.stats.equity.strategy,TRK.stats.equity.bench,TRK.stats.equity.base)}
+function drawTrk(){if(TRK&&TRK.stats.equity.dates.length)drawLines($("#cv2"),TRK.stats.equity.strategy,TRK.stats.equity.bench,TRK.stats.equity.base,TRK.stats.equity.mom)}
 addEventListener("resize",()=>{drawEq();drawTrk()});
 function renderStocks(j){
   const mk=(k,key,color)=>{
@@ -243,6 +245,14 @@ function renderTrk(j){
     K("平均持有",dy==null?"—":dy.toFixed(1)+" 日"),K("持股中",st.open_n+" 檔"),K("未實現(組合)",pc(st.unrealized,1))].join("");
   const lv=st.live,bf=st.backfill;
   $("#trk-score").innerHTML=`<div class="sub">實盤前瞻（${st.live_start?st.live_start+" 之後":"尚未開始"}）</div>`+scoreTable(lv.card)+`<div class="sub">歷史重播（回補，用過去資料逐日重算名單）</div>`+scoreTable(bf.card);
+  const cm=st.compare;
+  if(cm){
+    $("#trk-cmp").innerHTML=`<div class="tbl"><table><tr><th>做法</th><th>累計</th><th>回檔</th><th>筆數</th><th>勝率</th><th>每筆</th></tr>`+cm.map(r=>`<tr><td style="white-space:normal">${r.name}</td><td>${pc(r.total,1)}</td><td>${pc(r.mdd,1)}</td><td>${r.n??"—"}</td><td>${r.rate==null?"—":(r.rate*100).toFixed(0)+"%"}</td><td>${pc(r.avg)}</td></tr>`).join("")+`</table></div>`;
+    const sv=cm.filter(r=>r.id!=="bench"),bm=cm.find(r=>r.id==="bench"),best=[...sv].sort((a,b)=>b.total-a.total)[0];
+    $("#trk-cmpv").innerHTML=best.total>bm.total?`目前累計最高：<b>${best.name}</b>，贏過母體 ${((best.total-bm.total)*100).toFixed(1)} 個百分點。`:`四種做法目前<b>都沒有贏過直接持有母體</b>（最佳：${best.name}，落後 ${((bm.total-best.total)*100).toFixed(1)} 個百分點）。`;
+  }
+  const am=j.advice_mom;
+  $("#trk-advm").innerHTML=am&&am.rows.length?[...am.rows].sort((x,y)=>ACT_ORDER[x.act]-ACT_ORDER[y.act]||((y.ret??-9)-(x.ret??-9))||((y.score||0)-(x.score||0))).map(advRow).join(""):'<div class="empty">目前沒有動能持股或買進訊號（或資料尚未產生）。</div>';
   renderTrades();
   if(st.regime_card)$("#trk-reg").innerHTML=regTable(st.regime_card);
   const nm=st.sig_names||{};
