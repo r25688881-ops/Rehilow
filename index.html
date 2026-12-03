@@ -97,6 +97,7 @@ nav button{font-size:10.5px}
       <div class="leg"><span><i style="background:#22d3ee"></i>照建議</span><span><i style="background:#fbbf24"></i>不過濾</span><span><i style="background:#8b9ac7"></i>母體等權</span><span><i style="background:#c084fc"></i>動能選股</span></div></div>
     <div class="card"><h2>四種做法並排比較</h2><div id="trk-cmp"></div><div class="small" id="trk-cmpv" style="margin-top:8px"></div></div>
     <div class="card"><h2>動能選股：今日建議</h2><div id="trk-advm"></div><div class="small" style="margin-top:8px">順勢策略：站上月/季線、貼近 60 日高點、近 60 日漲幅最大者；收盤跌破 20 日線出場。與上方「反轉」建議獨立，用來比較哪種選股較準。</div></div>
+    <div class="card"><h2>穩健性檢查：動能選股換參數還贏嗎？</h2><div id="trk-sens"><div class="empty">尚無資料（Actions 執行後產生）</div></div></div>
     <div class="card"><h2>前瞻驗證：名單上的股票之後表現如何</h2><div id="trk-score"></div></div>
     <div class="card"><h2>大盤在季線上／下：偏多名單表現</h2><div id="trk-reg"></div><div class="small" style="margin-top:8px">看「超跌反彈」訊號是不是只有大盤轉強時才有效。筆數少於 30 的格子參考價值很低。</div></div>
     <div class="card"><h2>已結束的交易（買進→賣出）</h2><div class="seg2" id="trk-sort"><button data-s="profit" class="a">獲利高→低</button><button data-s="new">最新優先</button></div><div id="trk-trades"></div></div>
@@ -206,9 +207,9 @@ function advRow(r){
 }
 function scoreTable(c){
   const W=["1","5","10","20"],cell=(x,f)=>x&&x.n?f(x):"—";
-  return `<div class="tbl"><table><tr><th>持有</th><th>多筆數</th><th>多均</th><th>超額</th><th>命中</th><th>空均</th><th>空命中</th></tr>`+W.map(w=>{
-    const b=c.B[w],s=c.S[w];
-    return `<tr><td>${w} 日</td><td>${b.n||0}</td><td>${cell(b,x=>pc(x.avg))}</td><td>${cell(b,x=>pc(x.excess))}</td><td>${cell(b,x=>(x.rate*100).toFixed(0)+"%")}</td><td>${cell(s,x=>pc(x.avg))}</td><td>${cell(s,x=>(x.rate*100).toFixed(0)+"%")}</td></tr>`}).join("")+`</table></div>`;
+  return `<div class="tbl"><table><tr><th>持有</th><th>反轉筆數</th><th>超額</th><th>命中</th><th>動能筆數</th><th>超額</th><th>命中</th></tr>`+W.map(w=>{
+    const b=c.B[w],m=(c.M||{})[w]||{n:0};
+    return `<tr><td>${w} 日</td><td>${b.n||0}</td><td>${cell(b,x=>pc(x.excess))}</td><td>${cell(b,x=>(x.rate*100).toFixed(0)+"%")}</td><td>${m.n||0}</td><td>${cell(m,x=>pc(x.excess))}</td><td>${cell(m,x=>(x.rate*100).toFixed(0)+"%")}</td></tr>`}).join("")+`</table></div>`;
 }
 function regimeNote(r,known){
   if(!known||!r)return `<div class="vd">大盤季線狀態未知（找不到 taiex.csv），目前不做大盤過濾。</div>`;
@@ -261,6 +262,10 @@ function renderTrk(j){
   $("#trk-note").innerHTML=`規則：收盤出訊號、隔日開盤成交；「照建議」在大盤收盤低於季線（${p.regime_ma||60} 日均線）時暫停買進新股票，「不過濾」是不看大盤的對照組；最多同時 ${p.max_pos} 檔等權；停損 ${p.stop*100}%、自高點回落 ${p.trail*100}% 停利、最長持有 ${p.max_hold} 日；賣出後 ${p.cooldown} 日不買回。成本已計：手續費 ${(p.fee*100).toFixed(4)}%×2＋證交稅 ${p.tax*100}%。<br>限制：這是紙上模擬，不是真實下單；漲跌停鎖死視為成交不了；除權息當天股價下跌會被當成虧損（小幅低估報酬）；母體基準滿倉而策略有閒置現金，淨值比較對策略偏嚴格。「回補」是用歷史重播，真正可信的是「實盤前瞻」，需累積至少 30 筆。僅供研究，不構成投資建議。`;
   if(document.querySelector("#t-trk.a"))drawTrk();
 }
+function renderSens(j){
+  const r=j.rows;
+  $("#trk-sens").innerHTML=`<div class="vd">${j.verdict}</div><div class="tbl"><table><tr><th>設定（只改這一項）</th><th>累計</th><th>回檔</th><th>筆數</th><th>贏母體</th></tr>`+r.map(x=>`<tr><td style="white-space:normal">${x.name}</td><td>${pc(x.total,1)}</td><td>${pc(x.mdd,1)}</td><td>${x.n}</td><td>${x.win?"✓":"✗"}</td></tr>`).join("")+`</table></div><div class="small" style="margin-top:8px">${j.start} ～ ${j.end}，母體同期 ${pc(j.bench,1)}。每組都是從頭完整重跑，只動一個參數；贏的組數越多，代表結果越不依賴特定參數。</div>`;
+}
 function diagTrk(oldFmt){
   const st=DIAG["track.json"];
   return `<div class="vd"><b>找不到追蹤資料（track.json）${st?"，伺服器回應："+st:""}。</b>代表 GitHub 上的每日流程還沒產生它。</div>`
@@ -268,7 +273,8 @@ function diagTrk(oldFmt){
    +`<div class="vd">請依序檢查：<br>① repo 內 <b>.github/workflows/daily.yml</b> 是否已換成新版（內容要有 <b>track.py</b> 那一步）<br>② GitHub → Actions → 最近一次執行，看哪一步有紅色 ✗<br>③ repo 根目錄是否有 stock_signals.py、track.py（跑成功後會多出 stocks_hist.json、track.json）</div>`;
 }
 (async()=>{
-  const [s,t,k]=await Promise.all([load("signals.json"),load("stocks.json"),load("track.json")]);
+  const [s,t,k,sn]=await Promise.all([load("signals.json"),load("stocks.json"),load("track.json"),load("sensitivity.json")]);
+  if(sn)renderSens(sn);
   const oldFmt=!!(t&&t.buy&&t.buy[0]&&t.buy[0].vol_ratio===undefined);
   if(k)renderTrk(k);else $("#trk-verdict").innerHTML=diagTrk(oldFmt);
   if(s)renderSig(s);else{$("#asof").textContent="尚無資料，請先執行 Actions";$("#act").textContent="—"}
