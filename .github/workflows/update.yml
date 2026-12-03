@@ -59,13 +59,19 @@ jobs:
         continue-on-error: true
         run: python track.py
 
+      - name: 動能選股穩健性檢查（換參數是否仍贏母體）
+        id: sens
+        if: steps.fs.outcome == 'success'
+        continue-on-error: true
+        run: python sensitivity.py
+
       - name: 提交資料
         if: always() && steps.bt.outcome == 'success'
         run: |
           git config user.name "tw-radar-bot"
           git config user.email "bot@users.noreply.github.com"
-          for f in taiex.csv signals.json stocks.json track.json track_state.json; do [ -f "$f" ] && git add "$f"; done
-          git diff --cached --quiet || (git commit -m "data: $(date -u +%F) 更新" && git push)
+          for f in taiex.csv signals.json stocks.json track.json track_state.json sensitivity.json; do [ -f "$f" ] && git add "$f"; done
+          git diff --cached --quiet || { git commit -m "data: $(date -u +%F) 更新"; for n in 1 2 3; do git pull --rebase -X theirs && git push && break; sleep 5; done; }
 
       - name: 狀態摘要
         if: always()
@@ -76,6 +82,7 @@ jobs:
             echo "- 個股行情：${{ steps.fs.outcome }}"
             echo "- 選股：${{ steps.sel.outcome }}"
             echo "- 追蹤：${{ steps.trk.outcome }}"
+            echo "- 穩健性檢查：${{ steps.sens.outcome }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 個股流程失敗時標示為失敗
