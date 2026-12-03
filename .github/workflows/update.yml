@@ -15,12 +15,20 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      # 個股歷史檔很大，不放進 git（避免 repo 越來越肥），改用 Actions 快取保存
+      - name: 還原個股歷史快取
+        uses: actions/cache/restore@v4
+        with:
+          path: stocks_hist.json
+          key: hist-none
+          restore-keys: hist-
 
       - name: 下載加權指數日K（首次約抓 21 年，需數分鐘）
         id: taiex
@@ -29,16 +37,23 @@ jobs:
         id: bt
         run: python backtest.py
 
-      - name: 下載上市個股日行情（增量；首次回補約 135 個交易日，需數分鐘）
+      # 個股這三步失敗時不擋住大盤資料的更新，但最後會讓整個流程變紅，一眼看得出來
+      - name: 下載上市個股日行情（增量；首次回補約 600 天，需 30~40 分鐘）
         id: fs
         continue-on-error: true
         run: python fetch_stocks.py
+      - name: 儲存個股歷史快取
+        if: always() && hashFiles('stocks_hist.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: stocks_hist.json
+          key: hist-${{ github.run_id }}
       - name: 選出買賣各 10 檔
         id: sel
         if: steps.fs.outcome == 'success'
         continue-on-error: true
         run: python stock_signals.py
-      - name: 長期追蹤與驗證（紙上交易、每日建議、前瞻記分卡）
+      - name: 長期追蹤與驗證（兩組紙上交易、每日建議、前瞻記分卡）
         id: trk
         if: steps.fs.outcome == 'success'
         continue-on-error: true
@@ -49,7 +64,7 @@ jobs:
         run: |
           git config user.name "tw-radar-bot"
           git config user.email "bot@users.noreply.github.com"
-          for f in taiex.csv signals.json stocks.json stocks_hist.json track.json; do [ -f "$f" ] && git add "$f"; done
+          for f in taiex.csv signals.json stocks.json track.json track_state.json; do [ -f "$f" ] && git add "$f"; done
           git diff --cached --quiet || (git commit -m "data: $(date -u +%F) 更新" && git push)
 
       - name: 狀態摘要
@@ -66,5 +81,5 @@ jobs:
       - name: 個股流程失敗時標示為失敗
         if: steps.fs.outcome == 'failure' || steps.sel.outcome == 'failure' || steps.trk.outcome == 'failure'
         run: |
-          echo "::error::個股流程有步驟失敗。大盤資料已照常更新。"
+          echo "::error::個股流程有步驟失敗。大盤資料已照常更新；若是個股行情被限流，下次執行會自動接續。"
           exit 1
