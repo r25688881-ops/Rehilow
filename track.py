@@ -1,19 +1,21 @@
-"""長期追蹤與驗證：把每日『偏多/偏空』名單變成可驗證的紙上交易，輸出 track.json。
+"""長期追蹤與驗證：把每日『偏多/偏空』名單變成可驗證的紙上交易，輸出 track_state.json（程式用）與 track.json（網頁用）。
 
 兩件事，互相獨立：
- A. 紙上交易（回答「照著做會賺多少」）
-    - 收盤後出訊號，隔日『開盤價』成交（不偷看當日收盤）。含手續費 0.1425%×2 + 證交稅 0.3%。
+ A. 紙上交易（回答「照著做會賺多少」）—— 同時跑兩組，方便對照：
+      「過濾」組：大盤（加權指數）收盤在季線(60 日均線)下方時，暫停買進新股票；持股照常管理。
+      「不過濾」組：不看大盤，名單出現就買。
+    - 收盤後出訊號，隔日『開盤價』成交。含手續費 0.1425%×2 + 證交稅 0.3%。
     - 最多同時持有 MAX_POS 檔，等權；只做多（偏空名單用來當賣出訊號與反向驗證）。
-    - 每日對持股給建議：買進 / 續買 / 抱 / 賣出。
  B. 前瞻記分卡（回答「建議準不準」）
     - 名單上每一檔，記下隔日開盤進場後 1/5/10/20 日的報酬，並扣掉同期『母體等權平均』得到超額報酬。
-    - 偏多要「漲且贏過大盤」才算準；偏空要「跌」才算準。
+    - 另外依『當天大盤在季線上或下』分開統計，看訊號在哪種行情有效。
     - 第一次執行會用歷史資料『重播』（標記為回補）；之後每天新增的才是『實盤前瞻』。兩者分開統計。
 
-狀態全存在 track.json（要 commit），之後每天只增量處理新的交易日。
 用法：python track.py        # 增量
       python track.py --reset # 砍掉重來
 """
+import bisect
+import csv
 import datetime as dt
 import json
 import os
@@ -28,7 +30,10 @@ except ImportError:
     import importlib
     bt = importlib.import_module("回測")
 
-STATE = os.path.join(ROOT, "track.json")
+STATE = os.path.join(ROOT, "track_state.json")   # 完整狀態（每筆名單與前瞻報酬），程式自己讀
+UIFILE = os.path.join(ROOT, "track.json")        # 精簡版，網頁讀
+TAIEX = os.path.join(ROOT, "taiex.csv")
+VERSION = 2
 MAX_POS = 10          # 同時最多持股檔數（每檔 1/MAX_POS 資金）
 STOP = 0.08           # 停損：收盤跌破成本 8%
 TRAIL = 0.10          # 移動停利：自持有期間最高收盤回落 10%
@@ -36,24 +41,63 @@ MAX_HOLD = 20         # 最長持有交易日
 COOLDOWN = 5          # 賣出後 5 日內不再買回同一檔
 FEE = 0.001425        # 買、賣各一次（未計券商折讓，偏保守）
 TAX = 0.003           # 賣出證交稅
+REGIME_MA = 60        # 大盤季線
 WINDOWS = (1, 5, 10, 20)
 BM_MIN_VALUE = 1e8    # 母體基準：前一日成交值 ≥ 1 億的股票
+PRIMARY = "filter"
+SIMS = ("filter", "base")
+BLOCK_MSG = "大盤在季線下方，暫停買進新股票"
+
+
+def new_sim():
+    return {"pending": {"buy": [], "sell": []}, "open": [], "trades": [], "eq": []}
 
 
 def fresh():
-    return {"version": 1, "params": {"max_pos": MAX_POS, "stop": STOP, "trail": TRAIL, "max_hold": MAX_HOLD,
-                                      "fee": FEE, "tax": TAX, "cooldown": COOLDOWN},
-            "last": None, "start": None, "pending": {"buy": [], "sell": []},
-            "open": [], "trades": [], "picks": [], "bm": {}, "eq": [], "advice": None}
+    return {"version": VERSION,
+            "params": {"max_pos": MAX_POS, "stop": STOP, "trail": TRAIL, "max_hold": MAX_HOLD, "fee": FEE, "tax": TAX,
+                       "cooldown": COOLDOWN, "regime_ma": REGIME_MA},
+            "last": None, "start": None, "sims": {k: new_sim() for k in SIMS},
+            "picks": [], "bm": {}, "beq": [], "advice": None}
 
 
 def load_state():
     if os.path.exists(STATE) and "--reset" not in sys.argv:
         with open(STATE, encoding="utf-8") as f:
             s = json.load(f)
-        if s.get("version") == 1:
+        if s.get("version") == VERSION:
             return s
     return fresh()
+
+
+# ---------- 大盤狀態（加權指數 vs 季線）----------
+def load_taiex():
+    if not os.path.exists(TAIEX):
+        return None
+    ds, cs = [], []
+    with open(TAIEX, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            try:
+                ds.append(r["date"])
+                cs.append(float(r["close"]))
+            except (KeyError, ValueError):
+                continue
+    if len(cs) < REGIME_MA + 5:
+        return None
+    return ds, cs, bt.sma(cs, REGIME_MA)
+
+
+def regime_at(tx, D):
+    """D 當天收盤後已知的大盤狀態。找不到或資料太舊就回 None（此時不過濾）。"""
+    if tx is None:
+        return None
+    ds, cs, ma = tx
+    k = bisect.bisect_right(ds, D) - 1
+    if k < 0 or ma[k] is None:
+        return None
+    if (dt.date.fromisoformat(D) - dt.date.fromisoformat(ds[k])).days > 7:
+        return None
+    return {"ok": cs[k] > ma[k], "close": cs[k], "ma": round(ma[k], 2), "bias": round((cs[k] / ma[k] - 1) * 100, 2), "date": ds[k]}
 
 
 # ---------- 基準：母體等權平均 ----------
@@ -84,20 +128,21 @@ def bm_window(st, dates, idx, n):
     return v - 1
 
 
-# ---------- 交易可行性（漲跌停鎖死視為成交不了）----------
 def locked(r, prev_close, up):
+    """漲跌停鎖死（一價到底）視為成交不了。"""
     o, h, l = r[0], r[1], r[2]
     if h != l or not prev_close:
         return False
     return o >= prev_close * 1.09 if up else o <= prev_close * 0.91
 
 
-def advise(st, i, dates, buys, sells, closes):
+# ---------- 一組紙上交易 ----------
+def advise(sim, i, buys, sells, closes, allow_buy):
     """收盤後決定：持股要賣/續買/抱；名單上沒持有的列為買進。回傳 (advice_rows, pend_sell, pend_buy)。"""
     bset = {b["code"] for b in buys}
     sset = {s["code"] for s in sells}
     rows, pend_sell = [], []
-    for p in st["open"]:
+    for p in sim["open"]:
         c = closes.get(p["code"], p["last_close"])
         ret = c * (1 - FEE - TAX) / (p["entry"] * (1 + FEE)) - 1
         act, why = "抱", "沒有出場訊號，續抱"
@@ -115,42 +160,39 @@ def advise(st, i, dates, buys, sells, closes):
             pend_sell.append(p["code"])
         rows.append({"code": p["code"], "name": p["name"], "act": act, "why": why, "entry_date": p["entry_date"],
                      "entry": p["entry"], "close": c, "ret": round(ret, 4), "age": p["age"]})
-    held = {p["code"] for p in st["open"]}
-    free = MAX_POS - len(st["open"]) + len(pend_sell)
-    exited = {t["code"]: t["exit_i"] for t in st["trades"][-60:]}
+    held = {p["code"] for p in sim["open"]}
+    free = MAX_POS - len(sim["open"]) + len(pend_sell)
+    exited = {t["code"]: t["exit_i"] for t in sim["trades"][-60:]}
     pend_buy = []
     for b in buys:
         if b["code"] in held:
             continue
-        cool = i - exited.get(b["code"], -999) < COOLDOWN
-        if cool:
-            rows.append({"code": b["code"], "name": b["name"], "act": "觀望", "why": f"近 {COOLDOWN} 日剛賣出，暫不買回",
-                         "close": b["close"], "score": b["score"], "reasons": b["reasons"]})
+        base = {"code": b["code"], "name": b["name"], "close": b["close"], "score": b["score"], "reasons": b["reasons"]}
+        if not allow_buy:
+            rows.append(dict(base, act="觀望", why=BLOCK_MSG))
+        elif i - exited.get(b["code"], -999) < COOLDOWN:
+            rows.append(dict(base, act="觀望", why=f"近 {COOLDOWN} 日剛賣出，暫不買回"))
         elif len(pend_buy) < free:
             pend_buy.append(b["code"])
-            rows.append({"code": b["code"], "name": b["name"], "act": "買進", "why": "偏多訊號，明日開盤買進",
-                         "close": b["close"], "score": b["score"], "reasons": b["reasons"]})
+            rows.append(dict(base, act="買進", why="偏多訊號，明日開盤買進"))
         else:
-            rows.append({"code": b["code"], "name": b["name"], "act": "候補", "why": "持股已滿，暫列觀察",
-                         "close": b["close"], "score": b["score"], "reasons": b["reasons"]})
+            rows.append(dict(base, act="候補", why="持股已滿，暫列觀察"))
     return rows, pend_sell, pend_buy
 
 
-def process_day(st, hist, dates, i, live):
+def sim_day(st, sim, hist, dates, i, live):
+    """開盤先執行昨天決定的賣出、再買進；收盤更新淨值。"""
     D = dates[i]
     day, prev = hist["d"][D], hist["d"][dates[i - 1]]
-    if i >= 1:
-        st["bm"][D] = bm_day(hist, dates, i)
     r_day = 0.0
 
-    # 1) 開盤：先執行昨天決定的賣出，再買進
     keep_sell = []
-    for code in st["pending"]["sell"]:
-        p = next((x for x in st["open"] if x["code"] == code), None)
-        r = day.get(code)
+    for code in sim["pending"]["sell"]:
+        p = next((x for x in sim["open"] if x["code"] == code), None)
         if p is None:
             continue
-        if r is None or locked(r, prev.get(code, [0] * 6)[3], up=False):
+        r = day.get(code)
+        if r is None or r[0] <= 0 or locked(r, prev.get(code, [0] * 6)[3], up=False):
             keep_sell.append(code)  # 停牌或跌停鎖死，延到下一天
             continue
         px = r[0]
@@ -158,26 +200,25 @@ def process_day(st, hist, dates, i, live):
         ret = px * (1 - FEE - TAX) / (p["entry"] * (1 + FEE)) - 1
         ei = dates.index(p["entry_date"]) if p["entry_date"] in dates else i - p["age"]
         bmv = bm_window(st, dates, ei, max(1, i - ei)) if i - ei >= 1 else None
-        st["trades"].append({"code": code, "name": p["name"], "entry_date": p["entry_date"], "entry": p["entry"],
-                             "exit_date": D, "exit": px, "exit_i": i, "ret": round(ret, 4), "days": i - ei,
-                             "bm": None if bmv is None else round(bmv, 4), "why": p["why"], "live": p["live"]})
-        st["open"].remove(p)
-    st["pending"]["sell"] = keep_sell
+        sim["trades"].append({"code": code, "name": p["name"], "entry_date": p["entry_date"], "entry": p["entry"],
+                              "exit_date": D, "exit": px, "exit_i": i, "ret": round(ret, 4), "days": i - ei,
+                              "bm": None if bmv is None else round(bmv, 4), "why": p["why"], "live": p["live"]})
+        sim["open"].remove(p)
+    sim["pending"]["sell"] = keep_sell
 
-    for code in st["pending"]["buy"]:
+    for code in sim["pending"]["buy"]:
         r = day.get(code)
-        if r is None or len(st["open"]) >= MAX_POS or any(x["code"] == code for x in st["open"]):
+        if r is None or len(sim["open"]) >= MAX_POS or any(x["code"] == code for x in sim["open"]):
             continue
-        if locked(r, prev.get(code, [0] * 6)[3], up=True):
+        if r[0] <= 0 or locked(r, prev.get(code, [0] * 6)[3], up=True):
             continue  # 漲停鎖死買不到
         px = r[0]
         r_day += (r[3] / (px * (1 + FEE)) - 1) / MAX_POS
-        st["open"].append({"code": code, "name": hist["names"].get(code, ""), "entry_date": D, "entry": px,
-                           "last_close": r[3], "peak": r[3], "age": 1, "why": "", "live": live})
-    st["pending"]["buy"] = []
+        sim["open"].append({"code": code, "name": hist["names"].get(code, ""), "entry_date": D, "entry": px,
+                            "last_close": r[3], "peak": r[3], "age": 1, "why": "", "live": live})
+    sim["pending"]["buy"] = []
 
-    # 2) 其他持股：收盤對收盤
-    for p in st["open"]:
+    for p in sim["open"]:
         r = day.get(p["code"])
         if r is None or p["entry_date"] == D:
             continue
@@ -186,85 +227,105 @@ def process_day(st, hist, dates, i, live):
         p["peak"] = max(p["peak"], r[3])
         p["age"] += 1
 
-    # 3) 淨值（策略含閒置現金；基準為滿倉等權母體）
-    if st["eq"]:
-        _, e, b = st["eq"][-1]
-        st["eq"].append([D, round(e * (1 + r_day), 5), round(b * (1 + st["bm"][D][1]), 5)])
-    else:
-        st["eq"].append([D, 1.0, 1.0])
+    e = sim["eq"][-1][1] * (1 + r_day) if sim["eq"] else 1.0
+    sim["eq"].append([D, round(e, 5)])
 
-    # 4) 收盤後：今天的名單 → 記錄、決定明天的動作
+
+def process_day(st, hist, dates, i, live, tx):
+    D = dates[i]
+    day = hist["d"][D]
+    st["bm"][D] = bm_day(hist, dates, i)
+    st["beq"].append([D, round(st["beq"][-1][1] * (1 + st["bm"][D][1]), 5) if st["beq"] else 1.0])
+    reg = regime_at(tx, D)
+    g = None if reg is None else int(reg["ok"])
+
+    for sim in st["sims"].values():
+        sim_day(st, sim, hist, dates, i, live)
+
     buys, sells, _ = ss.pick(hist, dates, i)
-    closes = {c: r[3] for c, r in day.items()}
     for side, lst in (("B", buys), ("S", sells)):
         for x in lst:
-            st["picks"].append({"d": D, "s": side, "c": x["code"], "n": x["name"], "sc": x["score"], "id": x["ids"],
-                                "live": live, "r": {}, "b": {}})
-    rows, pend_sell, pend_buy = advise(st, i, dates, buys, sells, closes)
-    why = {r_["code"]: r_["why"] for r_ in rows if r_["act"] == "賣出"}
-    for p in st["open"]:
-        p["why"] = why.get(p["code"], p["why"])
-    st["pending"] = {"buy": pend_buy, "sell": pend_sell}
-    st["advice"] = {"date": D, "rows": rows, "sell_list": [{"code": s["code"], "name": s["name"], "score": s["score"], "reasons": s["reasons"]} for s in sells]}
+            st["picks"].append({"d": D, "s": side, "c": x["code"], "sc": x["score"], "id": x["ids"], "l": int(live), "g": g,
+                                "r": [None] * len(WINDOWS), "b": [None] * len(WINDOWS)})
+    closes = {c: r[3] for c, r in day.items()}
+    for name, sim in st["sims"].items():
+        allow = not (name == "filter" and reg is not None and not reg["ok"])
+        rows, pend_sell, pend_buy = advise(sim, i, buys, sells, closes, allow)
+        why = {r_["code"]: r_["why"] for r_ in rows if r_["act"] == "賣出"}
+        for p in sim["open"]:
+            p["why"] = why.get(p["code"], p["why"])
+        sim["pending"] = {"buy": pend_buy, "sell": pend_sell}
+        if name == PRIMARY:
+            st["advice"] = {"date": D, "rows": rows, "regime": reg,
+                            "sell_list": [{"code": s["code"], "name": s["name"], "score": s["score"], "reasons": s["reasons"]} for s in sells]}
     st["last"] = D
 
 
-# ---------- 前瞻報酬 ----------
+# ---------- 前瞻報酬與統計 ----------
 def fill_forward(st, hist, dates):
     pos = {d: k for k, d in enumerate(dates)}
     for pk in st["picks"]:
+        if None not in pk["r"]:
+            continue
         k = pos.get(pk["d"])
         if k is None:
             continue
-        for n in WINDOWS:
-            key = str(n)
-            if key in pk["r"] or k + n >= len(dates):
+        for wi, n in enumerate(WINDOWS):
+            if pk["r"][wi] is not None or k + n >= len(dates):
                 continue
             a, b = hist["d"][dates[k + 1]].get(pk["c"]), hist["d"][dates[k + n]].get(pk["c"])
             bw = bm_window(st, dates, k + 1, n)
             if a is None or b is None or a[0] <= 0 or bw is None:
                 continue
-            pk["r"][key] = round(b[3] / a[0] - 1, 4)
-            pk["b"][key] = round(bw, 4)
+            pk["r"][wi] = round(b[3] / a[0] - 1, 4)
+            pk["b"][wi] = round(bw, 4)
 
 
 def wilson_lb(k, n, z=1.64):
     return bt.wilson_lb(k, n, z) if n else 0.0
 
 
+def _cell(xs, side):
+    m = len(xs)
+    if not m:
+        return {"n": 0}
+    hit = sum(1 for r, b in xs if r > 0 and r > b) if side == "B" else sum(1 for r, _ in xs if r < 0)
+    return {"n": m, "avg": round(sum(r for r, _ in xs) / m, 4), "excess": round(sum(r - b for r, b in xs) / m, 4),
+            "hit": hit, "rate": round(hit / m, 3), "lb": round(wilson_lb(hit, m), 3)}
+
+
+def _xs(picks, side, wi):
+    return [(p["r"][wi], p["b"][wi]) for p in picks if p["s"] == side and p["r"][wi] is not None]
+
+
 def score_card(picks, live):
+    sel = [p for p in picks if bool(p["l"]) == live]
+    return {side: {str(n): _cell(_xs(sel, side, wi), side) for wi, n in enumerate(WINDOWS)} for side in ("B", "S")}
+
+
+def regime_card(picks):
+    """偏多名單：大盤在季線上 / 下 時，之後 5/10/20 日的表現。"""
     out = {}
-    for side in ("B", "S"):
-        out[side] = {}
-        for n in WINDOWS:
-            xs = [(p["r"][str(n)], p["b"][str(n)]) for p in picks if p["s"] == side and str(n) in p["r"] and (p["live"] if live else not p["live"])]
-            if not xs:
-                out[side][str(n)] = {"n": 0}
-                continue
-            m = len(xs)
-            avg = sum(r for r, _ in xs) / m
-            ex = sum(r - b for r, b in xs) / m
-            if side == "B":   # 偏多：要漲，而且贏過母體
-                hit = sum(1 for r, b in xs if r > 0 and r > b)
-            else:             # 偏空：要跌
-                hit = sum(1 for r, _ in xs if r < 0)
-            out[side][str(n)] = {"n": m, "avg": round(avg, 4), "excess": round(ex, 4), "hit": hit, "rate": round(hit / m, 3), "lb": round(wilson_lb(hit, m), 3)}
+    for g, label in ((1, "up"), (0, "down")):
+        sel = [p for p in picks if p["g"] == g]
+        out[label] = {str(n): _cell(_xs(sel, "B", WINDOWS.index(n)), "B") for n in (5, 10, 20)}
     return out
 
 
-def by_signal(picks, n=10):
+def by_signal(picks, side, n=10):
+    wi = WINDOWS.index(n)
     g = {}
     for p in picks:
-        if str(n) not in p["r"]:
+        if p["s"] != side or p["r"][wi] is None:
             continue
         for sid in p["id"]:
-            g.setdefault(sid, []).append(p["r"][str(n)] - p["b"][str(n)])
+            g.setdefault(sid, []).append(p["r"][wi] - p["b"][wi])
     rows = [{"id": k, "n": len(v), "excess": round(sum(v) / len(v), 4)} for k, v in g.items() if len(v) >= 5]
     return sorted(rows, key=lambda x: -x["excess"])
 
 
-def trade_stats(trades, live):
-    ts = [t for t in trades if (t["live"] if live else not t["live"])]
+def trade_stats(trades, live=None):
+    ts = [t for t in trades if live is None or (t["live"] if live else not t["live"])]
     if not ts:
         return {"n": 0}
     wins = sum(1 for t in ts if t["ret"] > 0)
@@ -275,8 +336,7 @@ def trade_stats(trades, live):
             "excess": round(sum(ex) / len(ex), 4) if ex else None}
 
 
-def verdict(card_live, card_back):
-    """依 10 日前瞻的偏多名單給白話結論；樣本不足就明說。"""
+def verdict(card_live, card_back, rc):
     def judge(c, label):
         b = c["B"].get("10", {"n": 0})
         if b["n"] < 30:
@@ -286,35 +346,57 @@ def verdict(card_live, card_back):
         if b["excess"] < 0:
             return f"{label}：目前沒有贏過大盤（平均超額 {b['excess'] * 100:+.2f}%），不建議照單操作"
         return f"{label}：結果不明確（平均超額 {b['excess'] * 100:+.2f}%，命中率 {b['rate'] * 100:.0f}%，統計上還不能下結論）"
-    return [judge(card_live, "實盤前瞻"), judge(card_back, "歷史重播")]
+    out = [judge(card_live, "實盤前瞻"), judge(card_back, "歷史重播")]
+    up, dn = rc["up"]["10"], rc["down"]["10"]
+    if up["n"] >= 30 and dn["n"] >= 30:
+        out.append(f"大盤分組（偏多名單 10 日超額）：季線上 {up['excess'] * 100:+.2f}%（{up['n']} 筆）／季線下 {dn['excess'] * 100:+.2f}%（{dn['n']} 筆）")
+    return out
 
 
-def finalize(st, hist, dates):
+def eq_stats(vals):
+    peak, mdd = 0.0, 0.0
+    for v in vals:
+        peak = max(peak, v)
+        mdd = min(mdd, v / peak - 1)
+    return {"total": round(vals[-1] - 1, 4), "mdd": round(mdd, 4)}
+
+
+def build_outputs(st, hist, dates):
     fill_forward(st, hist, dates)
-    eq = st["eq"]
-    mdd, peak = 0.0, 0.0
-    for _, e, _b in eq:
-        peak = max(peak, e)
-        mdd = min(mdd, e / peak - 1) if peak else mdd
-    step = max(1, len(eq) // 200)
-    live_eq = [x for x in eq if st["start"] and x[0] > st["start"]]
-    opens = []
-    for p in st["open"]:
-        opens.append({"code": p["code"], "name": p["name"], "entry_date": p["entry_date"], "entry": p["entry"], "close": p["last_close"],
-                      "ret": round(p["last_close"] * (1 - FEE - TAX) / (p["entry"] * (1 + FEE)) - 1, 4), "age": p["age"]})
+    prim, base = st["sims"][PRIMARY], st["sims"]["base"]
+    beq = st["beq"]
+    n = len(beq)
+    step = max(1, n // 200)
     cl, cb = score_card(st["picks"], True), score_card(st["picks"], False)
-    st["stats"] = {
-        "live": {"card": cl, "trades": trade_stats(st["trades"], True)},
-        "backfill": {"card": cb, "trades": trade_stats(st["trades"], False)},
-        "verdict": verdict(cl, cb),
-        "by_signal": by_signal([p for p in st["picks"] if p["s"] == "B"]), "by_signal_sell": by_signal([p for p in st["picks"] if p["s"] == "S"]),
-        "equity": {"dates": [x[0] for x in eq][::step], "strategy": [x[1] for x in eq][::step], "bench": [x[2] for x in eq][::step],
-                   "total": round(eq[-1][1] - 1, 4) if eq else 0, "bench_total": round(eq[-1][2] - 1, 4) if eq else 0, "mdd": round(mdd, 4),
-                   "live_total": round(live_eq[-1][1] / [x for x in eq if x[0] == st["start"]][0][1] - 1, 4) if live_eq else None},
+    rc = regime_card(st["picks"])
+    live_total = None
+    if st["start"]:
+        idx = next((k for k, x in enumerate(prim["eq"]) if x[0] == st["start"]), None)
+        if idx is not None and idx < len(prim["eq"]) - 1:
+            live_total = round(prim["eq"][-1][1] / prim["eq"][idx][1] - 1, 4)
+    opens = [{"code": p["code"], "name": p["name"], "entry_date": p["entry_date"], "entry": p["entry"], "close": p["last_close"],
+              "ret": round(p["last_close"] * (1 - FEE - TAX) / (p["entry"] * (1 + FEE)) - 1, 4), "age": p["age"]} for p in prim["open"]]
+    ps, bs = eq_stats([x[1] for x in prim["eq"]]), eq_stats([x[1] for x in base["eq"]])
+    ms = eq_stats([x[1] for x in beq])
+    regime_now = (st["advice"] or {}).get("regime")
+    stats = {
+        "live": {"card": cl, "trades": trade_stats(prim["trades"], True)},
+        "backfill": {"card": cb, "trades": trade_stats(prim["trades"], False)},
+        "regime_card": rc, "regime_now": regime_now, "regime_known": regime_now is not None,
+        "verdict": verdict(cl, cb, rc),
+        "by_signal": by_signal(st["picks"], "B"), "by_signal_sell": by_signal(st["picks"], "S"),
+        "equity": {"dates": [x[0] for x in beq][::step], "strategy": [x[1] for x in prim["eq"]][::step],
+                   "base": [x[1] for x in base["eq"]][::step], "bench": [x[1] for x in beq][::step],
+                   "total": ps["total"], "mdd": ps["mdd"], "base_total": bs["total"], "base_mdd": bs["mdd"],
+                   "bench_total": ms["total"], "live_total": live_total},
+        "base_trades": trade_stats(base["trades"]),
         "open_n": len(opens), "unrealized": round(sum(o["ret"] for o in opens) / MAX_POS, 4),
-        "live_start": st["start"], "generated": dt.datetime.now().isoformat(timespec="seconds"),
-        "sig_names": bt.SIG_NAMES,
+        "live_start": st["start"], "sig_names": bt.SIG_NAMES,
     }
+    st["stats"] = stats
+    ui = {"version": VERSION, "generated": dt.datetime.now().isoformat(timespec="seconds"), "params": st["params"],
+          "advice": st["advice"], "trades": prim["trades"], "open": opens, "stats": stats}
+    return ui
 
 
 def run():
@@ -323,6 +405,9 @@ def run():
     dates = sorted(hist["d"])
     if len(dates) < ss.MIN_BARS:
         raise SystemExit("資料不足，請先執行 fetch_stocks.py")
+    tx = load_taiex()
+    if tx is None:
+        print("[track] 找不到 taiex.csv 或資料不足：大盤過濾暫停（兩組結果會相同）")
     st = load_state()
     first_run = st["last"] is None
     todo = [i for i, d in enumerate(dates) if (st["last"] is None or d > st["last"]) and i >= ss.MIN_BARS - 1]
@@ -330,17 +415,18 @@ def run():
         for j in range(1, todo[0]):               # 先補齊開始日之前的基準
             st["bm"][dates[j]] = bm_day(hist, dates, j)
     for i in todo:
-        process_day(st, hist, dates, i, live=not first_run)
+        process_day(st, hist, dates, i, live=not first_run, tx=tx)
     if first_run and todo:
         st["start"] = st["last"]                  # 此日（含）以前＝回補；之後新增的＝實盤前瞻
     keep = set(dates)
     st["bm"] = {d: v for d, v in st["bm"].items() if d in keep or d >= (st["start"] or "")}
-    finalize(st, hist, dates)
+    ui = build_outputs(st, hist, dates)
     write_json(STATE, st)
-    s = st["stats"]
-    print(f"[track] 處理 {len(todo)} 日｜最新 {st['last']}｜持股 {len(st['open'])}｜已結 {len(st['trades'])} 筆｜"
-          f"淨值 {s['equity']['total'] * 100:+.1f}%（母體 {s['equity']['bench_total'] * 100:+.1f}%）")
-    for line in s["verdict"]:
+    write_json(UIFILE, ui)
+    s = st["stats"]["equity"]
+    print(f"[track] 處理 {len(todo)} 日｜最新 {st['last']}｜持股 {len(st['sims'][PRIMARY]['open'])}｜"
+          f"累計：過濾 {s['total'] * 100:+.1f}%／不過濾 {s['base_total'] * 100:+.1f}%／母體 {s['bench_total'] * 100:+.1f}%")
+    for line in st["stats"]["verdict"]:
         print("[track]", line)
 
 

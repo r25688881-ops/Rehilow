@@ -1,5 +1,9 @@
 """下載上市個股每日行情（TWSE MI_INDEX，每個交易日 1 次請求），增量更新 stocks_hist.json。
-只保留一般股票（4 碼、非 0 開頭，排除 ETF），並只保留最近約 200 個日曆日。
+只保留一般股票（4 碼、非 0 開頭，排除 ETF），並保留最近約 660 個日曆日（約 450 個交易日）。
+
+為了讓驗證涵蓋多種行情，首次會回補約 600 個日曆日（需 30~40 分鐘）。
+遇到抓取失敗（被證交所限流等）時『立刻存檔並停止』，下次從中斷處接續；
+這樣歷史永遠是連續的，不會有缺日讓報酬算錯。
 用法：python fetch_stocks.py
 """
 import datetime as dt
@@ -10,8 +14,9 @@ import sys
 from common import ROOT, get_json, num
 
 HISTF = os.path.join(ROOT, "stocks_hist.json")
-BACK_DAYS = 200      # 首次回補的日曆天數（約 135 個交易日）
-KEEP_DAYS = 220      # 檔案保留天數
+BACK_DAYS = 600      # 首次回補的日曆天數（約 430 個交易日）
+KEEP_DAYS = 660      # 檔案保留天數
+SAVE_EVERY = 25      # 每抓幾個交易日存一次檔，避免中途被中斷時全部白做
 
 
 def load():
@@ -19,6 +24,13 @@ def load():
         with open(HISTF, encoding="utf-8") as f:
             return json.load(f)
     return {"names": {}, "d": {}}
+
+
+def save(hist):
+    tmp = HISTF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(hist, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, HISTF)
 
 
 def parse(j):
@@ -51,24 +63,32 @@ def run():
         start = dt.date.fromisoformat(max(hist["d"])) + dt.timedelta(days=1)
     else:
         start = today - dt.timedelta(days=BACK_DAYS)
-    added, d = 0, start
+    added, d, failed = 0, start, None
     while d <= today:
         if d.weekday() < 5:
             j = get_json(f"https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={d:%Y%m%d}&type=ALL&response=json")
-            if j and j.get("stat") == "OK":
+            if j is None:                      # 連線失敗／被限流：停在這裡，保持歷史連續
+                failed = d
+                break
+            if j.get("stat") == "OK":          # 其他狀態（例如休市日）視為當天沒有交易
                 rows = parse(j)
                 if rows:
                     hist["d"][d.isoformat()] = {k: v[1] for k, v in rows.items()}
                     for k, v in rows.items():
                         hist["names"][k] = v[0]
                     added += 1
+                    if added % SAVE_EVERY == 0:
+                        save(hist)
+                        print(f"[stocks] 已抓到 {d}，累計新增 {added} 日", flush=True)
         d += dt.timedelta(days=1)
     cutoff = (today - dt.timedelta(days=KEEP_DAYS)).isoformat()
     hist["d"] = {k: v for k, v in hist["d"].items() if k >= cutoff}
-    with open(HISTF, "w", encoding="utf-8") as f:
-        json.dump(hist, f, ensure_ascii=False, separators=(",", ":"))
+    save(hist)
     n = len(hist["d"])
     print(f"[stocks] 共 {n} 個交易日，新增 {added}，最新 {max(hist['d']) if n else '-'}")
+    if failed:
+        print(f"[error] {failed} 抓取失敗（可能被證交所限流），已存檔，下次執行會從這天接續")
+        sys.exit(1)
     if n < 70:
         print("[error] 交易日不足 70 天，無法計算指標（可能被 TWSE 封鎖）")
         sys.exit(1)
