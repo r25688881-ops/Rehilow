@@ -3,7 +3,7 @@
 //  - 資料 JSON：網路優先（5 秒逾時），失敗回退到最後一次快取；快取鍵忽略 ?t= 參數
 //  - 預快取逐檔加入：個別檔案缺漏不會讓整個安裝失敗
 // 改動任何靜態檔案或此策略時，請把 VER +1。
-const VER = "tw-radar-v4";
+const VER = "tw-radar-v5";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png", "./signals.json", "./stocks.json", "./track.json"];
 const DATA_RE = /\/(signals|stocks|track)\.json$/;
 
@@ -48,13 +48,18 @@ async function networkFirstData(req, url) {
 }
 
 async function navigate(req) {
+  // 網頁本體：網路優先（4 秒逾時），離線或太慢才用快取；這樣更新 index.html 後重開就是新版
   const cache = await caches.open(VER);
-  const hit = (await cache.match("./index.html")) || (await cache.match("./"));
-  const net = fetch(req).then((res) => {
-    if (res.ok) cache.put("./index.html", res.clone());
+  try {
+    const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 4000));
+    const res = await Promise.race([fetch(req, { cache: "no-cache" }), timeout]);
+    if (!res.ok) throw new Error("bad status");
+    cache.put("./index.html", res.clone());
     return res;
-  }).catch(() => null);
-  return hit || (await net) || new Response("離線中且尚未快取，請先連線開啟一次。", { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  } catch (_) {
+    const hit = (await cache.match("./index.html")) || (await cache.match("./"));
+    return hit || new Response("離線中且尚未快取，請先連線開啟一次。", { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
 }
 
 async function staleWhileRevalidate(req) {
